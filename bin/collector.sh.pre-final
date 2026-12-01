@@ -1,0 +1,218 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -u
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+if [ -n "${ANDROID_HW_BRIDGE:-}" ]; then ROOT="$ANDROID_HW_BRIDGE"
+elif [ -d /tmp/android-hw-bridge/tree ]; then ROOT=/tmp/android-hw-bridge
+else ROOT="$PREFIX/tmp/android-hw-bridge"; fi
+TREE="$ROOT/tree"; PIDFILE="$ROOT/collector.pid"; SAMPLER_PID="$ROOT/sampler.pid"; GPU_PIDFILE="$ROOT/gpu-clock.pid"; LOG="$ROOT/collector.log"; GPU_LOG="$ROOT/gpu-clock.log"
+INTERVAL="${INTERVAL:-1}"
+mkdir -p "$TREE/proc/net" "$TREE/sys/devices/system/cpu" "$TREE/sys/class/kgsl/kgsl-3d0/devfreq" "$TREE/sys/class/devfreq/gpu" "$TREE/sys/class/thermal" "$TREE/sys/class/power_supply/battery"
+atomic_copy(){ local src="$1" dst="$2" tmp="${2}.tmp.$$"; [ -r "$src" ] || return 1; cat "$src" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }; chmod 0644 "$tmp"; mv -f "$tmp" "$dst"; }
+put(){ local dst="$1" tmp="${1}.tmp.$$"; printf '%s\n' "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$dst"; }
+collect_cpu(){
+  local out="$TREE/sys/devices/system/cpu" d n f src rel
+  for d in /sys/devices/system/cpu/cpu[0-9]*; do
+    [ -d "$d" ] || continue; n=${d##*/}; mkdir -p "$out/$n/cpufreq" "$out/$n/topology"
+    for f in online; do [ -r "$d/$f" ] && atomic_copy "$d/$f" "$out/$n/$f"; done
+    for f in scaling_cur_freq scaling_min_freq scaling_max_freq cpuinfo_cur_freq cpuinfo_min_freq cpuinfo_max_freq scaling_governor scaling_available_governors affected_cpus related_cpus; do
+      [ -r "$d/cpufreq/$f" ] && atomic_copy "$d/cpufreq/$f" "$out/$n/cpufreq/$f"
+    done
+    for f in core_id physical_package_id thread_siblings_list core_siblings_list; do
+      [ -r "$d/topology/$f" ] && atomic_copy "$d/topology/$f" "$out/$n/topology/$f"
+    done
+    for f in cpu_capacity cpu_capacity_orig; do [ -r "$d/$f" ] && atomic_copy "$d/$f" "$out/$n/$f"; done
+  done
+  for f in online possible present kernel_max; do [ -r "/sys/devices/system/cpu/$f" ] && atomic_copy "/sys/devices/system/cpu/$f" "$out/$f"; done
+  # Some Android kernels expose cpufreq at policyN rather than cpuN/cpufreq.
+  for d in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+    [ -d "$d" ] || continue; n=${d##*/}; mkdir -p "$out/cpufreq/$n"
+    for f in affected_cpus related_cpus scaling_cur_freq scaling_min_freq scaling_max_freq cpuinfo_cur_freq cpuinfo_min_freq cpuinfo_max_freq scaling_governor scaling_available_governors; do
+      [ -r "$d/$f" ] && atomic_copy "$d/$f" "$out/cpufreq/$n/$f"
+    done
+  done
+}
+collect_gpu(){
+  local s=/sys/class/kgsl/kgsl-3d0 d="$TREE/sys/class/kgsl/kgsl-3d0" f cur="" avail="" minv="" maxv="" gov="" x name val probe_cur="$TREE/sys/class/devfreq/gpu/cur_freq" probe_used=0
+  mkdir -p "$d/devfreq" "$TREE/sys/class/devfreq/gpu"
+
+  # Preserve readable native KGSL attributes. Permission-denied nodes are
+  # deliberately omitted; no fake values are created for them.
+  for f in gpu_model gpubusy gpu_busy_percentage gpuclk gpuclk_mhz gpu_available_frequencies gpu_max_clock_mhz gpu_min_clock_mhz max_gpuclk gpumem_mapped page_alloc mapped page_alloc_max memstore; do
+    [ -r "$s/$f" ] && atomic_copy "$s/$f" "$d/$f"
+  done
+
+  # First choice: a readable kernel devfreq cur_freq (Hz).
+  for x in /sys/class/devfreq/*; do
+    [ -d "$x" ] || continue
+    name=${x##*/}
+    case "$name" in *kgsl*|*KGSL*|*gpu*|*GPU*|*adreno*|*Adreno*)
+      if [ -r "$x/cur_freq" ]; then
+        val=$(tr -d '[:space:]' < "$x/cur_freq" 2>/dev/null)
+        case "$val" in ''|*[!0-9]*) ;; *) cur="$val";; esac
+      fi
+      for f in available_frequencies min_freq max_freq governor; do
+        if [ -r "$x/$f" ]; then
+          atomic_copy "$x/$f" "$d/devfreq/$f"
+          case "$f" in
+            available_frequencies) avail=$(cat "$x/$f" 2>/dev/null);;
+            min_freq) minv=$(cat "$x/$f" 2>/dev/null);;
+            max_freq) maxv=$(cat "$x/$f" 2>/dev/null);;
+            governor) gov=$(cat "$x/$f" 2>/dev/null);;
+          esac
+        fi
+      done
+      break
+    esac
+  done
+
+  # If kernel devfreq is not readable, use the verified DroidDeck KGSL
+  # cycle-counter sampler. It writes Hz atomically at 4 samples/second.
+  if [ -z "$cur" ] && [ -r "$probe_cur" ]; then
+    val=$(tr -d '[:space:]' < "$probe_cur" 2>/dev/null)
+    case "$val" in ''|*[!0-9]*) ;; *)
+      if [ "$val" -ge 50000000 ] 2>/dev/null && [ "$val" -le 2000000000 ] 2>/dev/null; then cur="$val"; probe_used=1; fi
+    esac
+  fi
+
+  # gpuclk is only a requested/target clock on some Qualcomm kernels, not
+  # necessarily the measured clock. Use it only as a last-resort source.
+  if [ -z "$cur" ] && [ -r "$s/gpuclk" ]; then
+    val=$(tr -d '[:space:]' < "$s/gpuclk" 2>/dev/null)
+    case "$val" in ''|*[!0-9]*) ;; *) cur="$val";; esac
+  fi
+
+  if [ -n "$cur" ]; then
+    put "$d/devfreq/cur_freq" "$cur"
+    [ "$probe_used" -eq 1 ] || put "$TREE/sys/class/devfreq/gpu/cur_freq" "$cur"
+    if [ "$probe_used" -eq 1 ]; then put "$d/clock_source" "KGSL hardware counters (DroidDeck method)"; else put "$d/clock_source" "Android devfreq/sysfs"; fi
+    put "$d/gpuclk" "$cur"
+    put "$d/gpuclk_mhz" "$((cur/1000000))"
+    [ -n "$minv" ] && put "$TREE/sys/class/devfreq/gpu/min_freq" "$minv"
+    [ -n "$maxv" ] && put "$TREE/sys/class/devfreq/gpu/max_freq" "$maxv"
+    [ -n "$avail" ] && put "$TREE/sys/class/devfreq/gpu/available_frequencies" "$avail"
+    [ -n "$gov" ] && put "$TREE/sys/class/devfreq/gpu/governor" "$gov"
+  else
+    rm -f "$d/devfreq/cur_freq" "$TREE/sys/class/devfreq/gpu/cur_freq" "$d/gpuclk" "$d/gpuclk_mhz"
+  fi
+
+  # KGSL gpubusy is a cumulative busy/total counter pair on common kernels.
+  # Compute utilization from deltas between samples, not busy/total since boot.
+  if [ -r "$s/gpubusy" ]; then
+    local sample busy total prevbusy prevtotal dbusy dtotal pct state="$ROOT/gpubusy.prev"
+    sample=$(cat "$s/gpubusy" 2>/dev/null)
+    if [[ "$sample" =~ ^[[:space:]]*([0-9]+)[[:space:]]+([0-9]+)[[:space:]]*$ ]]; then
+      busy="${BASH_REMATCH[1]}"; total="${BASH_REMATCH[2]}"
+      prevbusy=""; prevtotal=""
+      if [ -r "$state" ]; then read -r prevbusy prevtotal < "$state" || true; fi
+      printf '%s %s\n' "$busy" "$total" > "$state.tmp.$$" && mv -f "$state.tmp.$$" "$state"
+      if [[ "$prevbusy" =~ ^[0-9]+$ && "$prevtotal" =~ ^[0-9]+$ ]] && \
+         [ "$busy" -ge "$prevbusy" ] 2>/dev/null && [ "$total" -gt "$prevtotal" ] 2>/dev/null; then
+        dbusy=$((busy-prevbusy)); dtotal=$((total-prevtotal))
+        if [ "$dtotal" -gt 0 ] && [ "$dbusy" -le "$dtotal" ]; then
+          pct=$(awk -v b="$dbusy" -v t="$dtotal" 'BEGIN { printf "%.1f", (b * 100.0) / t }')
+          put "$d/gpu_busy_percentage" "$pct"
+          put "$d/gpu_utilization" "$pct"
+          put "$d/devfreq/gpu_load" "$pct"
+          put "$d/devfreq/load" "$pct"
+          put "$TREE/sys/class/devfreq/gpu/load" "$pct"
+          put "$TREE/sys/class/devfreq/gpu/gpu_busy_percentage" "$pct"
+        else
+          rm -f "$d/gpu_busy_percentage" "$d/gpu_utilization" "$d/devfreq/gpu_load" "$d/devfreq/load" "$TREE/sys/class/devfreq/gpu/load" "$TREE/sys/class/devfreq/gpu/gpu_busy_percentage"
+        fi
+      else
+        rm -f "$d/gpu_busy_percentage" "$d/gpu_utilization" "$d/devfreq/gpu_load" "$d/devfreq/load" "$TREE/sys/class/devfreq/gpu/load" "$TREE/sys/class/devfreq/gpu/gpu_busy_percentage"
+      fi
+    else
+      rm -f "$d/gpu_busy_percentage" "$d/gpu_utilization" "$d/devfreq/gpu_load" "$d/devfreq/load" "$TREE/sys/class/devfreq/gpu/load" "$TREE/sys/class/devfreq/gpu/gpu_busy_percentage"
+    fi
+  else
+    rm -f "$d/gpu_busy_percentage" "$d/gpu_utilization" "$d/devfreq/gpu_load" "$d/devfreq/load" "$TREE/sys/class/devfreq/gpu/load" "$TREE/sys/class/devfreq/gpu/gpu_busy_percentage"
+  fi
+}
+collect_thermal(){ local d n dst; for d in /sys/class/thermal/thermal_zone*; do [ -r "$d/type" ] && [ -r "$d/temp" ] || continue; n=${d##*/}; dst="$TREE/sys/class/thermal/$n"; mkdir -p "$dst"; atomic_copy "$d/type" "$dst/type"; atomic_copy "$d/temp" "$dst/temp"; done; }
+collect_battery(){ local d="$TREE/sys/class/power_supply/battery" json="$ROOT/battery.json"; mkdir -p "$d"; command -v termux-battery-status >/dev/null 2>&1 || return; termux-battery-status > "$json.tmp" 2>/dev/null && mv -f "$json.tmp" "$json" || return; command -v python3 >/dev/null 2>&1 || return; python3 - "$json" "$d" <<'PYBAT'
+import json,sys,os,tempfile
+j=json.load(open(sys.argv[1])); d=sys.argv[2]
+def put(k,v):
+ if v is None:return
+ fd,t=tempfile.mkstemp(prefix=k+'.',dir=d)
+ with os.fdopen(fd,'w') as f: f.write(str(v)+'\n')
+ os.chmod(t,0o644); os.replace(t,os.path.join(d,k))
+def integer(v):
+ try:return int(float(v))
+ except (TypeError,ValueError):return None
+def tenths(v):
+ try:return int(round(float(v)*10))
+ except (TypeError,ValueError):return None
+pct=integer(j.get('percentage'))
+temp=tenths(j.get('temperature'))
+# Termux:API voltage is mV; convert to Linux power_supply microvolts.
+vol=integer(j.get('voltage')); vol=None if vol is None else vol*1000
+# Termux:API current/current_average are already microamps. Do NOT multiply by 1000.
+cur=integer(j.get('current'))
+cur_avg=integer(j.get('current_average'))
+raw=str(j.get('status','Unknown')).strip().lower()
+# Linux power_supply convention: negative current while discharging.
+if cur is not None:
+ cur=-abs(cur) if raw == 'discharging' else abs(cur)
+if cur_avg is not None:
+ cur_avg=-abs(cur_avg) if raw == 'discharging' else abs(cur_avg)
+# Linux power_supply power_now is microwatts: uV * uA / 1,000,000.
+power=None if vol is None or cur is None else abs(vol*cur)//1000000
+charge_now=integer(j.get('charge_counter'))
+# Termux:API does not expose charge_full. Estimate full-charge capacity from
+# charge_counter and percentage; this is an estimate, not design capacity.
+charge_full=None
+if charge_now is not None and pct is not None and pct > 0:
+ charge_full=int(round(charge_now*100.0/pct))
+cycle=integer(j.get('cycle'))
+status={'charging':'Charging','discharging':'Discharging','full':'Full','not_charging':'Not charging'}.get(raw,raw.capitalize())
+plug=str(j.get('plugged','')).strip().lower()
+online=1 if plug in ('1','true','ac','usb','wireless','plugged_ac','plugged_usb','plugged_wireless') else 0
+health=str(j.get('health','Good')).replace('_',' ').title()
+tech=str(j.get('technology','Li-ion'))
+for k,v in [('capacity',pct),('status',status),('temp',temp),('voltage_now',vol),('current_now',cur),('current_avg',cur_avg),('power_now',power),('charge_now',charge_now),('charge_full',charge_full),('cycle_count',cycle),('health',health),('online',online),('type','Battery'),('present',1),('technology',tech)]:put(k,v)
+u=['POWER_SUPPLY_NAME=battery','POWER_SUPPLY_TYPE=Battery',f'POWER_SUPPLY_STATUS={status}',f'POWER_SUPPLY_HEALTH={health}','POWER_SUPPLY_PRESENT=1',f'POWER_SUPPLY_ONLINE={online}']
+for k,v in [('CAPACITY',pct),('TEMP',temp),('VOLTAGE_NOW',vol),('CURRENT_NOW',cur),('CURRENT_AVG',cur_avg),('POWER_NOW',power),('CHARGE_NOW',charge_now),('CHARGE_FULL',charge_full),('CYCLE_COUNT',cycle)]:
+ if v is not None:u.append(f'POWER_SUPPLY_{k}={v}')
+u.append('POWER_SUPPLY_TECHNOLOGY='+tech)
+put('uevent','\n'.join(u))
+PYBAT
+}
+collect_network(){ local d n rx tx rp tp out="$TREE/proc/net/dev"; { printf 'Inter-|   Receive                                                |  Transmit\n'; printf ' face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n'; for d in /sys/class/net/*; do [ -d "$d" ] || continue; n=${d##*/}; rx=$(cat "$d/statistics/rx_bytes" 2>/dev/null || echo 0); rp=$(cat "$d/statistics/rx_packets" 2>/dev/null || echo 0); tx=$(cat "$d/statistics/tx_bytes" 2>/dev/null || echo 0); tp=$(cat "$d/statistics/tx_packets" 2>/dev/null || echo 0); printf '%6s: %7s %7s 0 0 0 0 0 0 %7s %7s 0 0 0 0 0 0\n' "$n" "$rx" "$rp" "$tx" "$tp"; done; } > "$out.tmp.$$"; chmod 0644 "$out.tmp.$$"; mv -f "$out.tmp.$$" "$out"; }
+collect_once(){ [ -r /proc/meminfo ] && atomic_copy /proc/meminfo "$TREE/proc/meminfo"; [ -r /proc/vmstat ] && atomic_copy /proc/vmstat "$TREE/proc/vmstat"; collect_cpu; collect_gpu; collect_thermal; collect_battery; collect_network; }
+gpu_probe_start(){
+  local probe="$ROOT/bin/gpu-clock-probe"
+  [ -x "$probe" ] || { echo 'GPU clock sampler binary not installed'; return 0; }
+  if [ -f "$GPU_PIDFILE" ] && kill -0 "$(cat "$GPU_PIDFILE")" 2>/dev/null; then return 0; fi
+  # The sampler is a fallback only when Android does not expose a readable
+  # live devfreq/gpuclk node to this unprivileged Termux process.
+  local readable=0 x name
+  [ -r /sys/class/kgsl/kgsl-3d0/gpuclk ] && readable=1
+  for x in /sys/class/devfreq/*; do
+    [ -d "$x" ] || continue
+    name=${x##*/}
+    case "$name" in *kgsl*|*KGSL*|*gpu*|*GPU*|*adreno*|*Adreno*)
+      [ -r "$x/cur_freq" ] && readable=1
+      ;;
+    esac
+  done
+  if [ "$readable" -eq 1 ]; then echo 'GPU clock: readable native sysfs source found; KGSL probe not started'; return 0; fi
+  "$probe" "$TREE/sys/class/devfreq/gpu/cur_freq" 250 >>"$GPU_LOG" 2>&1 &
+  echo $! > "$GPU_PIDFILE"
+  echo "GPU KGSL hardware-counter sampler started PID $(cat "$GPU_PIDFILE")"
+}
+start(){
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then echo "collector already running PID $(cat "$PIDFILE")"; gpu_probe_start; return; fi
+  (trap 'rm -f "$PIDFILE"; exit 0' INT TERM HUP; while :; do collect_once; sleep "$INTERVAL"; done) >>"$LOG" 2>&1 & echo $! > "$PIDFILE"
+  if [ -x "$ROOT/bin/host-sampler" ] && { [ ! -f "$SAMPLER_PID" ] || ! kill -0 "$(cat "$SAMPLER_PID")" 2>/dev/null; }; then "$ROOT/bin/host-sampler" "$ROOT" >>"$LOG" 2>&1 & echo $! > "$SAMPLER_PID"; fi
+  gpu_probe_start
+  echo "Android virtual hardware tree updating: $ROOT/tree"
+}
+stop(){
+  for f in "$PIDFILE" "$SAMPLER_PID" "$GPU_PIDFILE"; do
+    if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; fi
+  done
+  echo stopped
+}
+case "${1:-start}" in start) start;; stop) stop;; once) collect_once; [ -x "$ROOT/bin/host-sampler" ] && "$ROOT/bin/host-sampler" "$ROOT" once; echo snapshot-updated;; status) for f in "$PIDFILE" "$SAMPLER_PID" "$GPU_PIDFILE"; do if [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "$(basename "$f"): running PID $(cat "$f")"; else echo "$(basename "$f"): stopped"; fi; done; echo "GPU clock Hz: $(cat "$TREE/sys/class/devfreq/gpu/cur_freq" 2>/dev/null || echo unavailable)"; echo "tree: $TREE";; doctor) echo '=== host source permissions ==='; for f in /proc/meminfo /sys/devices/system/cpu/online /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq /sys/class/kgsl/kgsl-3d0/gpu_model /sys/class/kgsl/kgsl-3d0/gpubusy /sys/class/thermal/thermal_zone22/temp; do [ -r "$f" ] && echo "OK $f" || echo "UNAVAILABLE $f"; done; echo '=== GPU clock probe ==='; [ -x "$ROOT/bin/gpu-clock-probe" ] && echo 'probe binary: OK' || echo 'probe binary: MISSING'; [ -r "$TREE/sys/class/devfreq/gpu/cur_freq" ] && echo "probe clock: $(cat "$TREE/sys/class/devfreq/gpu/cur_freq") Hz" || echo 'probe clock: waiting/unavailable'; echo '=== virtual files ==='; find "$TREE" -type f -print | sort;; *) echo "Usage: $0 {start|stop|once|status|doctor}"; exit 2;; esac

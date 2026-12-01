@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -u
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+if [ -n "${ANDROID_HW_BRIDGE:-}" ]; then ROOT="$ANDROID_HW_BRIDGE"
+elif [ -d /tmp/android-hw-bridge/tree ]; then ROOT=/tmp/android-hw-bridge
+else ROOT="$PREFIX/tmp/android-hw-bridge"; fi
+T="$ROOT/tree"
+readv(){ [ -r "$1" ] && tr '\n' ' ' < "$1" || printf 'unavailable'; }
+case "${1:-status}" in
+  status|show)
+    echo 'Android Hardware Bridge v1.1 — live host snapshot'
+    echo "CPU online: $(readv "$T/sys/devices/system/cpu/online")"
+    echo "CPU0 frequency: $(readv "$T/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") kHz"
+    echo "GPU: $(readv "$T/sys/class/kgsl/kgsl-3d0/gpu_model")"
+    echo "GPU utilization: $(readv "$T/sys/class/devfreq/gpu/load") %"
+    echo "GPU clock: $(readv "$T/sys/class/devfreq/gpu/cur_freq") Hz ($(awk -v x="$(cat "$T/sys/class/devfreq/gpu/cur_freq" 2>/dev/null || echo 0)" 'BEGIN{if(x>0)printf "%.0f",x/1000000;else printf "unavailable"}') MHz)"
+    if [ -f "$ROOT/gpu-clock.pid" ] && kill -0 "$(cat "$ROOT/gpu-clock.pid")" 2>/dev/null; then echo "GPU clock sampler: running (PID $(cat "$ROOT/gpu-clock.pid"))"; else echo "GPU clock sampler: stopped/unavailable"; fi
+    echo "GPU clock source: $(readv "$T/sys/class/kgsl/kgsl-3d0/clock_source")"
+    echo "GPU busy counters: $(readv "$T/sys/class/kgsl/kgsl-3d0/gpubusy")"
+    echo "RAM: $(awk '/MemTotal:|MemAvailable:|MemFree:|SwapTotal:|SwapFree:/ {printf "%s=%s%s ",$1,$2,$3}' "$T/proc/meminfo" 2>/dev/null || echo unavailable)"
+    echo "Load average: $(readv "$T/proc/loadavg")"
+    echo "Uptime: $(readv "$T/proc/uptime")"
+    echo 'GPU thermal zones:'
+    for d in "$T"/sys/class/thermal/thermal_zone*; do
+      [ -r "$d/type" ] && [ -r "$d/temp" ] || continue
+      typ=$(readv "$d/type"); tmp=$(readv "$d/temp")
+      case "$tmp" in *[!0-9]*|'') printf '  %s: %s (raw %s)\n' "${d##*/}" "$typ" "$tmp";; *) awk -v t="$typ" -v v="$tmp" 'BEGIN{printf "  %s: %.1f C\n",t,v/1000}' ;; esac
+    done
+    echo "Battery: $(readv "$T/sys/class/power_supply/battery/capacity")% / $(readv "$T/sys/class/power_supply/battery/status")"
+    ;;
+  gpu)
+    echo "GPU model: $(readv "$T/sys/class/kgsl/kgsl-3d0/gpu_model")"
+    hz=$(cat "$T/sys/class/devfreq/gpu/cur_freq" 2>/dev/null || echo 0)
+    awk -v x="$hz" 'BEGIN{if(x>0)printf "GPU clock: %.0f MHz\n",x/1000000;else print "GPU clock: unavailable"}'
+    echo "GPU utilization: $(readv "$T/sys/class/devfreq/gpu/load") %"
+    echo "GPU temperature zones:"
+    for d in "$T"/sys/class/thermal/thermal_zone*; do
+      [ -r "$d/type" ] && [ -r "$d/temp" ] || continue
+      typ=$(readv "$d/type"); tmp=$(readv "$d/temp")
+      case "$typ" in *gpu*|*GPU*|*gpuss*|*GPUSS*) awk -v t="$typ" -v v="$tmp" 'BEGIN{if(v ~ /^[0-9]+$/)printf "  %s: %.1f C\n",t,v/1000;else printf "  %s: unavailable\n",t}';; esac
+    done
+    ;;
+  version) echo 'Android Hardware Bridge v1.1';;
+  *) echo "Usage: $0 [status|show|gpu|version]"; exit 2;;
+esac
