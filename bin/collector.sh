@@ -366,7 +366,7 @@ collect_battery() {
     local d="$TREE/sys/class/power_supply/battery"
     local json="$ROOT/battery.json"
 
-    mkdir -p "$d"
+    mkdir -p "$d" "$TREE/run/udev/data"
     command -v termux-battery-status >/dev/null 2>&1 || return
 
     termux-battery-status > "$json.tmp" 2>/dev/null &&
@@ -374,20 +374,30 @@ collect_battery() {
 
     command -v python3 >/dev/null 2>&1 || return
 
-    python3 - "$json" "$d" <<'PYBAT'
+    python3 - "$json" "$d" "$TREE/run/udev/data/+power_supply:battery" <<'PYBAT'
 import json,sys,os,tempfile
 
 j=json.load(open(sys.argv[1]))
 d=sys.argv[2]
+udev_path=sys.argv[3]
 
-def put(k,v):
+def put_in_dir(target_dir,k,v):
     if v is None:
         return
-    fd,t=tempfile.mkstemp(prefix=k+'.',dir=d)
+    fd,t=tempfile.mkstemp(prefix=k+'.',dir=target_dir)
     with os.fdopen(fd,'w') as f:
         f.write(str(v)+'\n')
     os.chmod(t,0o644)
-    os.replace(t,os.path.join(d,k))
+    os.replace(t,os.path.join(target_dir,k))
+
+def put_atomic_file(target_file,content):
+    parent=os.path.dirname(target_file)
+    os.makedirs(parent,exist_ok=True)
+    fd,t=tempfile.mkstemp(prefix='.udev.',dir=parent)
+    with os.fdopen(fd,'w') as f:
+        f.write(content)
+    os.chmod(t,0o644)
+    os.replace(t,target_file)
 
 def integer(v):
     try:
@@ -454,7 +464,7 @@ for k,v in [
     ('health',health),('online',online),('type','Battery'),
     ('present',1),('technology',tech)
 ]:
-    put(k,v)
+    put_in_dir(d,k,v)
 
 u=[
     'POWER_SUPPLY_NAME=battery',
@@ -465,6 +475,18 @@ u=[
     f'POWER_SUPPLY_ONLINE={online}'
 ]
 
+udev_props=[
+    'S:class/power_supply/battery',
+    'E:SUBSYSTEM=power_supply',
+    'E:DEVTYPE=power_supply',
+    'E:POWER_SUPPLY_NAME=battery',
+    'E:POWER_SUPPLY_TYPE=Battery',
+    f'E:POWER_SUPPLY_STATUS={status}',
+    f'E:POWER_SUPPLY_HEALTH={health}',
+    'E:POWER_SUPPLY_PRESENT=1',
+    f'E:POWER_SUPPLY_ONLINE={online}'
+]
+
 for k,v in [
     ('CAPACITY',pct),('TEMP',temp),('VOLTAGE_NOW',vol),
     ('CURRENT_NOW',cur),('CURRENT_AVG',cur_avg),
@@ -473,9 +495,13 @@ for k,v in [
 ]:
     if v is not None:
         u.append(f'POWER_SUPPLY_{k}={v}')
+        udev_props.append(f'E:POWER_SUPPLY_{k}={v}')
 
 u.append('POWER_SUPPLY_TECHNOLOGY='+tech)
-put('uevent','\n'.join(u))
+udev_props.append('E:POWER_SUPPLY_TECHNOLOGY='+tech)
+
+put_in_dir(d,'uevent','\n'.join(u))
+put_atomic_file(udev_path,'\n'.join(udev_props)+'\n')
 PYBAT
 }
 
