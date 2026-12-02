@@ -102,46 +102,93 @@ static int copy_readable_vmstat(const char *path, char *out, size_t cap) {
 
 static void emit_vmstat(void) {
     char native[32768];
-    /* Native /proc/vmstat is authoritative and contains the full event set. */
-    if (strcmp(getenv("ANDROID_HW_FORCE_VMSTAT_FALLBACK") ?
-               getenv("ANDROID_HW_FORCE_VMSTAT_FALLBACK") : "0", "1") != 0 &&
+
+    /* Prefer the real Android kernel vmstat whenever readable. */
+    const char *force_fallback = getenv("ANDROID_HW_FORCE_VMSTAT_FALLBACK");
+    if ((!force_fallback || strcmp(force_fallback, "1") != 0) &&
         copy_readable_vmstat("/proc/vmstat", native, sizeof(native))) {
         atomic_write("/proc/vmstat", native);
-        atomic_write("/proc/vmstat.status", "source=native /proc/vmstat\ncomplete=yes\n");
+        atomic_write("/proc/vmstat.status",
+            "source=native /proc/vmstat\n"
+            "complete=yes\n");
         return;
     }
 
     long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) page_size = 4096;
-    /* Linux vmstat names, sourced from the matching meminfo gauges. */
-    const struct { const char *mem; const char *vm; } items[] = {
-        {"MemFree",       "nr_free_pages"},
-        {"Active(anon)",  "nr_active_anon"},
-        {"Inactive(anon)","nr_inactive_anon"},
-        {"Active(file)",  "nr_active_file"},
-        {"Inactive(file)","nr_inactive_file"},
-        {"Unevictable",   "nr_unevictable"},
-        {"SReclaimable",  "nr_slab_reclaimable"},
+    if (page_size <= 0)
+        page_size = 4096;
+
+    /*
+     * These are gauges derivable from Android /proc/meminfo.
+     * Values are converted from kB to base pages.
+     * Do not fabricate cumulative event counters.
+     */
+    const struct {
+        const char *mem;
+        const char *vm;
+    } items[] = {
+        {"MemFree",        "nr_free_pages"},
+        {"Active(anon)",   "nr_active_anon"},
+        {"Inactive(anon)", "nr_inactive_anon"},
+        {"Active(file)",   "nr_active_file"},
+        {"Inactive(file)", "nr_inactive_file"},
+        {"Unevictable",    "nr_unevictable"},
+
+        {"Mapped",         "nr_mapped"},
+        {"Shmem",          "nr_shmem"},
+        {"Dirty",          "nr_dirty"},
+        {"Writeback",      "nr_writeback"},
+
+        {"SReclaimable",   "nr_slab_reclaimable"},
+        {"SUnreclaim",     "nr_slab_unreclaimable"},
+
+        {"PageTables",     "nr_page_table_pages"},
+        {"KernelStack",    "nr_kernel_stack"},
+        {"SwapCached",     "nr_swapcached"},
     };
-    char out[4096];
+
+    char out[4096] = {0};
     size_t off = 0;
-    for (size_t i = 0; i < sizeof(items)/sizeof(items[0]); i++) {
+
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
         long long kb = meminfo_kb(items[i].mem);
-        if (kb < 0) continue;
+        if (kb < 0)
+            continue;
+
         long long pages = (kb * 1024LL) / page_size;
-        int n = snprintf(out + off, sizeof(out) - off, "%s %lld\n", items[i].vm, pages);
-        if (n < 0 || (size_t)n >= sizeof(out) - off) break;
+
+        int n = snprintf(out + off, sizeof(out) - off,
+                         "%s %lld\n", items[i].vm, pages);
+
+        if (n < 0 || (size_t)n >= sizeof(out) - off)
+            break;
+
         off += (size_t)n;
     }
-    if (off) {
+
+    if (off > 0) {
         atomic_write("/proc/vmstat", out);
+
         atomic_write("/proc/vmstat.status",
-            "source=/proc/meminfo\ncomplete=no\n"
-            "available=nr_free_pages,nr_active_anon,nr_inactive_anon,nr_active_file,nr_inactive_file,nr_unevictable,nr_slab_reclaimable\n"
-            "unavailable=pgfault,pgmajfault,pgpgin,pgpgout,pswpin,pswpout,pgscan_*,pgsteal_* (Android host denies /proc/vmstat)\n");
+            "source=/proc/meminfo\n"
+            "complete=no\n"
+            "available=nr_free_pages,nr_active_anon,nr_inactive_anon,"
+            "nr_active_file,nr_inactive_file,nr_unevictable,"
+            "nr_mapped,nr_shmem,nr_dirty,nr_writeback,"
+            "nr_slab_reclaimable,nr_slab_unreclaimable,"
+            "nr_page_table_pages,nr_kernel_stack,nr_swapcached\n"
+            "unavailable=pgfault,pgmajfault,pgpgin,pgpgout,"
+            "pswpin,pswpout,pgscan_*,pgsteal_*\n");
     } else {
+        /* Remove stale data if neither source is readable. */
+        char stale[PATH_MAX];
+        snprintf(stale, sizeof(stale), "%s/tree/proc/vmstat", root);
+        unlink(stale);
+
         atomic_write("/proc/vmstat.status",
-            "source=unavailable\ncomplete=no\nreason=/proc/vmstat and /proc/meminfo are not readable\n");
+            "source=unavailable\n"
+            "complete=no\n"
+            "reason=/proc/vmstat and /proc/meminfo unavailable\n");
     }
 }
 
