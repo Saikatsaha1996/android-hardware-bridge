@@ -1,0 +1,4 @@
+Repository: Saikatsaha1996/android-hardware-bridge
+Target branch: main
+Patch base commit: 2caa387507964780e2b557edf2598fead0274dcd
+Patch does not modify UPower source or binaries.

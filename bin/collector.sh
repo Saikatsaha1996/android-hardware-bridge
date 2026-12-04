@@ -452,13 +452,14 @@ for k,v in [
     ('power_now',power),('charge_now',charge_now),
     ('charge_full',charge_full),('cycle_count',cycle),
     ('health',health),('online',online),('type','Battery'),
-    ('present',1),('technology',tech)
+    ('present',1),('technology',tech),('scope','System')
 ]:
     put(k,v)
 
 u=[
     'POWER_SUPPLY_NAME=battery',
     'POWER_SUPPLY_TYPE=Battery',
+    'POWER_SUPPLY_SCOPE=System',
     f'POWER_SUPPLY_STATUS={status}',
     f'POWER_SUPPLY_HEALTH={health}',
     'POWER_SUPPLY_PRESENT=1',
